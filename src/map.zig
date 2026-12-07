@@ -15,7 +15,7 @@ pub const gitignore = @import("map/handle_gitignore.zig");
 const version = "0.2.0";
 
 pub fn main(init: std.process.Init) !void {
-    const alloc = std.heap.page_allocator;
+    const alloc = init.gpa;
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());

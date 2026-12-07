@@ -43,7 +43,7 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
     var dir = try std.Io.Dir.cwd().openDir(io, full_path, .{ .iterate = true });
     defer dir.close(io);
 
-    var files: std.ArrayList(struct { name: []const u8, meta: Metadata }) = .empty;
+    var files: std.ArrayList(struct { name: []const u8, meta: Metadata, meta_moved: bool }) = .empty;
     defer {
         for (files.items) |*f| {
             alloc.free(f.name);
@@ -52,12 +52,17 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
     }
     errdefer {
         for (files.items) |*f| {
-            alloc.free(f.meta.name);
-            alloc.free(f.meta.description);
+            // meta fields are moved into result Entries below; only free
+            // the ones that were never consumed, or they would be
+            // double-freed alongside the result errdefer.
+            if (!f.meta_moved) {
+                alloc.free(f.meta.name);
+                alloc.free(f.meta.description);
+            }
         }
     }
 
-    var subdirs: std.ArrayList(struct { name: []const u8, entries: std.ArrayList(Entry) }) = .empty;
+    var subdirs: std.ArrayList(struct { name: []const u8, entries: std.ArrayList(Entry), entries_moved: bool }) = .empty;
     defer {
         for (subdirs.items) |*d| {
             alloc.free(d.name);
@@ -66,6 +71,9 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
     }
     errdefer {
         for (subdirs.items) |*d| {
+            // entries lists are moved into result Entries below; skip the
+            // ones already consumed to avoid double-free.
+            if (d.entries_moved) continue;
             for (d.entries.items) |*e| {
                 e.deinit(alloc);
             }
@@ -93,12 +101,18 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
                 alloc.free(meta.name);
                 alloc.free(meta.description);
             }
-            try files.append(alloc, .{ .name = try alloc.dupe(u8, entry.name), .meta = meta });
+            try files.append(alloc, .{ .name = try alloc.dupe(u8, entry.name), .meta = meta, .meta_moved = false });
         } else if (entry.kind == .directory) {
             const child_rel = if (rel.len == 0) entry.name else try std.fs.path.join(alloc, &.{ rel, entry.name });
             defer if (rel.len > 0) alloc.free(child_rel);
-            const entries = try scanDirInternal(alloc, io, base, child_rel, gitignore);
-            try subdirs.append(alloc, .{ .name = try alloc.dupe(u8, entry.name), .entries = entries });
+            var entries = try scanDirInternal(alloc, io, base, child_rel, gitignore);
+            // If the append below fails, `entries` would leak — it is only
+            // owned by subdirs once stored.
+            errdefer {
+                for (entries.items) |*e| e.deinit(alloc);
+                entries.deinit(alloc);
+            }
+            try subdirs.append(alloc, .{ .name = try alloc.dupe(u8, entry.name), .entries = entries, .entries_moved = false });
         }
     }
 
@@ -110,7 +124,7 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
         result.deinit(alloc);
     }
 
-    for (files.items) |f| {
+    for (files.items) |*f| {
         const path = if (rel.len == 0)
             try alloc.dupe(u8, f.name)
         else
@@ -122,9 +136,10 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
             .description = f.meta.description,
             .path = path,
         });
+        f.meta_moved = true;
     }
 
-    for (subdirs.items) |d| {
+    for (subdirs.items) |*d| {
         const rel_path = if (rel.len == 0) d.name else try std.fs.path.join(alloc, &.{ rel, d.name });
         defer if (rel.len > 0) alloc.free(rel_path);
         const path = try std.fmt.allocPrint(alloc, "{s}/", .{rel_path});
@@ -138,6 +153,7 @@ fn scanDirInternal(alloc: std.mem.Allocator, io: std.Io, base: []const u8, rel: 
             .path = path,
             .children = d.entries,
         });
+        d.entries_moved = true;
     }
 
     return result;

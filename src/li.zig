@@ -192,6 +192,61 @@ fn joinArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Resolve the source document path for `li mind build`. The result is
+/// relative to `ws_root` when the file lives inside the workspace (so it
+/// survives cwd changes), or absolute when it does not.
+fn mindMapSourcePath(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, file_path: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    const file_abs = if (std.fs.path.isAbsolute(file_path))
+        try std.Io.Dir.realPathFileAbsoluteAlloc(io, file_path, allocator)
+    else
+        try cwd.realPathFileAlloc(io, file_path, allocator);
+    defer allocator.free(file_abs);
+
+    const ws_abs = try cwd.realPathFileAlloc(io, ws_root, allocator);
+    defer allocator.free(ws_abs);
+
+    const rel = std.fs.path.relative(allocator, ws_abs, null, ws_abs, file_abs) catch null;
+    defer if (rel) |r| allocator.free(r);
+
+    if (rel) |r| {
+        if (r.len > 0 and !std.mem.startsWith(u8, r, "..")) {
+            return allocator.dupe(u8, r);
+        }
+    }
+    return allocator.dupe(u8, file_abs);
+}
+
+/// Read the source document recorded in a mind-map. `source_path` (new
+/// format) is resolved against the workspace root; legacy maps only have
+/// the path in `title`, which was relative to the build-time cwd, so both
+/// candidates are tried.
+fn readMindMapSourceDoc(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, mind_map: *const mindmap.MindMap) ![]u8 {
+    const src = mind_map.source_path orelse mind_map.title;
+    var candidates: [2][]u8 = undefined;
+    var n: usize = 0;
+    if (std.fs.path.isAbsolute(src)) {
+        candidates[n] = try allocator.dupe(u8, src);
+        n += 1;
+    } else {
+        candidates[n] = try std.fs.path.join(allocator, &.{ ws_root, src });
+        n += 1;
+        candidates[n] = try allocator.dupe(u8, src);
+        n += 1;
+    }
+    defer for (candidates[0..n]) |c| allocator.free(c);
+
+    var last_err: anyerror = error.FileNotFound;
+    for (candidates[0..n]) |c| {
+        if (std.Io.Dir.cwd().readFileAlloc(io, c, allocator, .unlimited)) |data| {
+            return data;
+        } else |err| {
+            last_err = err;
+        }
+    }
+    return last_err;
+}
+
 const ScanContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -278,55 +333,66 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
         }
     }
 
-    var kb_dir = try std.Io.Dir.openDirAbsolute(io, ws_root, .{ .iterate = true });
-    defer kb_dir.close(io);
+    // `watch`, `mind`, and `serve` manage the graph themselves (watch rebuilds
+    // on change, serve reads graph.json from disk, mind works on a single
+    // file), so they skip the full workspace scan and PageRank entirely.
+    const needs_scan = !std.mem.eql(u8, cmd, "watch") and
+        !std.mem.eql(u8, cmd, "mind") and
+        !std.mem.eql(u8, cmd, "serve");
 
-    const cache_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, ".li", "cache.json" });
-    defer allocator.free(cache_path);
-
-    var kb_cache = cache.Cache.init(allocator);
-    defer kb_cache.deinit();
-    kb_cache.load(io, cache_path) catch |err| {
-        if (err != error.FileNotFound) {
-            std.debug.print("Note: Could not load cache: {any}. Starting fresh.\n", .{err});
-        }
-    };
-
-    var new_cache = cache.Cache.init(allocator);
-    defer new_cache.deinit();
-
-    var walker = try kb_dir.walk(allocator);
-    defer walker.deinit();
-
-    while (try walker.next(io)) |entry| {
-        if (isHiddenPath(entry.path)) continue;
-
-        const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
-            std.mem.endsWith(u8, entry.basename, ".org") or
-            std.mem.endsWith(u8, entry.basename, ".txt") or
-            std.mem.endsWith(u8, entry.basename, ".pdf");
-        if (entry.kind == .file and is_supported) {
-            processScanFile(.{
-                .allocator = allocator,
-                .io = io,
-                .ws_root = ws_root,
-                .kb_dir = kb_dir,
-                .kb_parser = &kb_parser,
-                .kb_graph = &kb_graph,
-                .kb_cache = &kb_cache,
-                .new_cache = &new_cache,
-            }, entry.path) catch |err| {
-                std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
-                continue;
-            };
-        }
-    }
-
-    try new_cache.save(io, cache_path);
-
-    try kb_graph.resolveBacklinks();
-    var pr_scores = try kb_graph.computePageRank(10);
+    var pr_scores = std.StringHashMap(f32).init(allocator);
     defer pr_scores.deinit();
+
+    if (needs_scan) {
+        var kb_dir = try std.Io.Dir.openDirAbsolute(io, ws_root, .{ .iterate = true });
+        defer kb_dir.close(io);
+
+        const cache_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, ".li", "cache.json" });
+        defer allocator.free(cache_path);
+
+        var kb_cache = cache.Cache.init(allocator);
+        defer kb_cache.deinit();
+        kb_cache.load(io, cache_path) catch |err| {
+            if (err != error.FileNotFound) {
+                std.debug.print("Note: Could not load cache: {any}. Starting fresh.\n", .{err});
+            }
+        };
+
+        var new_cache = cache.Cache.init(allocator);
+        defer new_cache.deinit();
+
+        var walker = try kb_dir.walk(allocator);
+        defer walker.deinit();
+
+        while (try walker.next(io)) |entry| {
+            if (isHiddenPath(entry.path)) continue;
+
+            const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
+                std.mem.endsWith(u8, entry.basename, ".org") or
+                std.mem.endsWith(u8, entry.basename, ".txt") or
+                std.mem.endsWith(u8, entry.basename, ".pdf");
+            if (entry.kind == .file and is_supported) {
+                processScanFile(.{
+                    .allocator = allocator,
+                    .io = io,
+                    .ws_root = ws_root,
+                    .kb_dir = kb_dir,
+                    .kb_parser = &kb_parser,
+                    .kb_graph = &kb_graph,
+                    .kb_cache = &kb_cache,
+                    .new_cache = &new_cache,
+                }, entry.path) catch |err| {
+                    std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                    continue;
+                };
+            }
+        }
+
+        try new_cache.save(io, cache_path);
+
+        try kb_graph.resolveBacklinks();
+        pr_scores = try kb_graph.computePageRank(10);
+    }
 
     if (std.mem.eql(u8, cmd, "scan")) {
         std.debug.print("Workspace scanned. {d} nodes processed.\n", .{kb_graph.nodes.count()});
@@ -458,6 +524,11 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
             var mind_map = try mindmap.MindMap.init(allocator, file_path, "");
             defer mind_map.deinit(allocator);
 
+            // Store the source path relative to the workspace root so
+            // `li mind query` resolves it regardless of the caller's cwd.
+            // Documents outside the workspace fall back to an absolute path.
+            mind_map.source_path = try mindMapSourcePath(allocator, io, ws_root, file_path);
+
             // Steal tree's children into the mind-map to avoid double-free
             if (tree.children) |*ch| {
                 mind_map.nodes = ch.*;
@@ -487,10 +558,11 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
             var mind_map = try serialize.deserializeFromJson(allocator, json_str);
             defer mind_map.deinit(allocator);
 
-            // Read the source document to assemble context
-            const doc = std.Io.Dir.cwd().readFileAlloc(io, mind_map.title, allocator, .unlimited) catch |err| {
-                std.debug.print("Warning: could not read source document '{s}' ({any}). Using mind-map tree only.\n", .{ mind_map.title, err });
-                return;
+            // Read the source document to assemble context; fall back to an
+            // empty document so the query can still run on the tree alone.
+            const doc = readMindMapSourceDoc(allocator, io, ws_root, &mind_map) catch |err| blk: {
+                std.debug.print("Warning: could not read source document '{s}' ({any}). Using mind-map tree only.\n", .{ mind_map.source_path orelse mind_map.title, err });
+                break :blk try allocator.dupe(u8, "");
             };
             defer allocator.free(doc);
 
@@ -958,8 +1030,8 @@ fn startServer(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, po
                 };
                 defer mind_map.deinit(allocator);
 
-                const doc = std.Io.Dir.cwd().readFileAlloc(io, mind_map.title, allocator, .unlimited) catch |err| {
-                    log.err("Could not read source document '{s}': {any}", .{ mind_map.title, err });
+                const doc = readMindMapSourceDoc(allocator, io, ws_root, &mind_map) catch |err| {
+                    log.err("Could not read source document '{s}': {any}", .{ mind_map.source_path orelse mind_map.title, err });
                     try serveJsonError(&conn_writer.interface, "Could not read source document.");
                     conn_writer.interface.flush() catch |flush_err| {
                         log.err("Failed to flush error response: {any}", .{flush_err});

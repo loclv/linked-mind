@@ -25,6 +25,11 @@
 - Fixed `#tag` false positives on tokens like `C#language` and `page.com/#anchor` by checking the preceding character.
 - Fixed test flakiness from tests mutating the process CWD via `setCurrentDir`; `findWorkspaceRoot` now accepts a start path and tests use per-module `std.Io.Threaded` instances instead of the shared `global_single_threaded`.
 - Serialized `zig build test` run steps in `build.zig` to avoid cross-binary races on fixed temp filenames.
+- Fixed `map/scanner.zig` double-free/leak on out-of-memory paths: metadata fields and child entry lists moved into result `Entry` values are now tracked as consumed before error cleanup runs.
+- Fixed `map-builder` using `std.heap.page_allocator`; now uses `init.gpa` like the rest of the codebase.
+- Added a 30-second TCP connect timeout to LLM requests so unreachable endpoints fail instead of hanging forever (note: this path bypasses `std.http.Client`'s HTTP-proxy handling; read timeouts remain unsupported by the client API).
+- Fixed `mind-map.json` storing the source path in `title`, which broke `li mind query`/`/api/query` when invoked from a different cwd. Added a `source_path` field stored relative to the workspace root (absolute when outside it); query resolves it against the workspace and falls back to `title` for legacy maps. `li mind query` now also degrades to mind-map-tree-only context instead of aborting when the source document is unreadable.
+- `li watch`, `li mind`, and `li serve` no longer pay for a full workspace scan and PageRank on startup; they manage the graph themselves.
 
 ## [Unreleased] - 2026-10-04
 

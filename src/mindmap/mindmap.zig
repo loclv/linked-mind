@@ -125,12 +125,17 @@ pub const ConceptNode = struct {
 pub const MindMap = struct {
     title: []const u8,
     summary: []const u8,
+    // Workspace-relative (or absolute, when outside the workspace) path of
+    // the source document. `title` historically doubled as this path, which
+    // broke `mind query` when invoked from a different cwd.
+    source_path: ?[]const u8 = null,
     nodes: std.ArrayList(ConceptNode),
 
     pub fn init(alloc: std.mem.Allocator, title: []const u8, summary: []const u8) !MindMap {
         return .{
             .title = try alloc.dupe(u8, title),
             .summary = try alloc.dupe(u8, summary),
+            .source_path = null,
             .nodes = std.ArrayList(ConceptNode).empty,
         };
     }
@@ -138,6 +143,7 @@ pub const MindMap = struct {
     pub fn deinit(self: *MindMap, alloc: std.mem.Allocator) void {
         alloc.free(self.title);
         alloc.free(self.summary);
+        if (self.source_path) |sp| alloc.free(sp);
         for (self.nodes.items) |*n| n.deinit(alloc);
         self.nodes.deinit(alloc);
         self.* = undefined;
@@ -154,6 +160,12 @@ pub const MindMap = struct {
         try jws.write(self.title);
         try jws.objectField("summary");
         try jws.write(self.summary);
+        try jws.objectField("source_path");
+        if (self.source_path) |sp| {
+            try jws.write(sp);
+        } else {
+            try jws.write(@as(?[]const u8, null));
+        }
         try jws.objectField("nodes");
         try jws.write(self.nodes.items);
         try jws.endObject();
@@ -182,6 +194,7 @@ const JsonConceptNode = struct {
 const JsonMindMap = struct {
     title: []const u8,
     summary: []const u8,
+    source_path: ?[]const u8 = null,
     nodes: []JsonConceptNode,
 };
 
@@ -232,6 +245,7 @@ pub fn fromJson(alloc: std.mem.Allocator, json_data: []const u8) !MindMap {
     const jm = parsed.value;
     const title = try alloc.dupe(u8, jm.title);
     const summary = try alloc.dupe(u8, jm.summary);
+    const source_path: ?[]const u8 = if (jm.source_path) |sp| try alloc.dupe(u8, sp) else null;
 
     var nodes = try std.ArrayList(ConceptNode).initCapacity(alloc, jm.nodes.len);
     for (jm.nodes) |jn| {
@@ -241,6 +255,7 @@ pub fn fromJson(alloc: std.mem.Allocator, json_data: []const u8) !MindMap {
     return .{
         .title = title,
         .summary = summary,
+        .source_path = source_path,
         .nodes = nodes,
     };
 }

@@ -155,6 +155,28 @@ pub const LLMService = struct { // ziglint-ignore: Z032
         return std.mem.span(from_env);
     }
 
+    /// Opens a connection with a bounded TCP connect timeout, then issues the
+    /// request on it. `std.http.Client.request` accepts an pre-acquired
+    /// connection for exactly this purpose; the client itself exposes no
+    /// timeout, so an unreachable endpoint would otherwise hang forever.
+    /// Note: this bypasses `client.connect`'s HTTP-proxy handling.
+    fn connectAndRequest(client: *std.http.Client, uri: std.Uri, extra_headers: []const std.http.Header) !std.http.Client.Request {
+        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
+        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const host = try uri.getHost(&host_buf);
+        const port: u16 = uri.port orelse switch (protocol) {
+            .plain => 80,
+            .tls => 443,
+        };
+        const conn = try client.connectTcpOptions(.{
+            .host = host,
+            .port = port,
+            .protocol = protocol,
+            .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(30), .clock = .awake } },
+        });
+        return client.request(.POST, uri, .{ .connection = conn, .extra_headers = extra_headers });
+    }
+
     pub fn chat(self: *LLMService, llm_req: *const LLMRequest) !LLMResponse {
         const api_key = try self.getApiKey();
         var current_model = llm_req.model;
@@ -189,7 +211,7 @@ pub const LLMService = struct { // ziglint-ignore: Z032
                 .{ .name = "Content-Type", .value = "application/json" },
             };
 
-            var req = client.request(.POST, uri, .{ .extra_headers = &extra_headers }) catch |err| {
+            var req = connectAndRequest(&client, uri, &extra_headers) catch |err| {
                 std.log.err("LLM HTTP request failed (attempt {d}/{d}): {any}", .{ attempt + 1, max_attempts, err });
                 if (attempt + 1 < max_attempts) {
                     attempt += 1;
