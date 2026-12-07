@@ -43,6 +43,7 @@ pub fn search(
     if (seed_node) |sn| {
         hop_cache = try computeHops(allocator, g, sn, hop_radius);
     }
+    defer if (hop_cache) |*hc| hc.deinit();
 
     var scored: std.ArrayList(HybridResult) = .empty;
     defer scored.deinit(allocator);

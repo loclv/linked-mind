@@ -219,7 +219,17 @@ pub fn main(init: std.process.Init) !void {
         defer walker.deinit();
 
         while (try walker.next(io)) |entry| {
-            if (std.mem.startsWith(u8, entry.basename, ".")) continue;
+            // Skip entries where any path segment is hidden, so nested
+            // hidden dirs are pruned too — not just dot-files at the root.
+            var hidden = false;
+            var segs = std.mem.splitScalar(u8, entry.path, '/');
+            while (segs.next()) |seg| {
+                if (seg.len > 0 and seg[0] == '.') {
+                    hidden = true;
+                    break;
+                }
+            }
+            if (hidden) continue;
             
             const rel_dir = std.fs.path.dirname(entry.path) orelse "";
             if (try gitignore.isIgnored(allocator, target, rel_dir, entry.basename, entry.kind == .directory)) continue;
@@ -269,7 +279,7 @@ pub fn main(init: std.process.Init) !void {
 test "checkMarkdownFile: valid metadata" {
     const testing = std.testing;
     const allocator = testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const temp_base = "test_mdlint_temp";
@@ -307,7 +317,7 @@ test "checkMarkdownFile: valid metadata" {
 test "checkMarkdownFile: missing all metadata" {
     const testing = std.testing;
     const allocator = testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const temp_base = "test_mdlint_temp";
@@ -345,7 +355,7 @@ test "checkMarkdownFile: missing all metadata" {
 test "checkMarkdownFile: missing description metadata" {
     const testing = std.testing;
     const allocator = testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const temp_base = "test_mdlint_temp";

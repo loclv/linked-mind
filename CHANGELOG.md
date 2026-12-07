@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed org-mode heading tag extraction capturing only the last tag; all `:tag1:tag2:` tags are now parsed.
+- Fixed `findNodeByTitle` substring matching causing wrong link resolution; now prefers exact match (including title-without-extension) with substring as last-resort fallback.
+- Fixed `map.csv` format collision: `li clusters` now writes `graph.csv` (11-column graph schema) instead of overwriting the 3-column docs CSV, and `updateGraphAndExport` now also regenerates `map.toon`.
+- Fixed multi-word arguments for `li similar` and `li mind query` (arguments are now joined instead of using only the first token).
+- Fixed `li mind query` ignoring the configured model; now uses `config.model` from `LLMConfig`.
+- Fixed mind-map heading extraction treating `#tag`-style lines and fenced code blocks as headings, and bounded `source_end` to the next same-or-higher-level heading instead of end-of-file.
+- Fixed scan loops aborting on a single bad file; per-file errors are now logged as warnings and scanning continues (applies to `li scan`-family commands, `updateGraphAndExport`, and `main.zig`).
+- Fixed corrupt `cache.json` panicking on malformed entry types; loads now type-check union fields and fall back to a fresh cache.
+- Fixed `max_retries` LLM config values >7 panicking on `@intCast` to `u3`; now clamped to 0-7.
+- Fixed LLM response body being read unbounded; responses over 10MB now return `error.ResponseTooLarge`.
+- Fixed `computeHops` result leaking in hybrid search.
+- Fixed embedding engine leaking vocabulary keys and retaining stale vectors on corpus rebuild.
+- Fixed hidden-path filtering to check every path segment (`.li`, `.git`, nested dot-dirs) instead of only `.li`-prefixed root entries.
+- Fixed `.gitignore` handling to support `!` negation and git-correct `*`/`**` semantics.
+- Fixed `/api/add-link` accepting `]`/newlines in parameters and appending duplicate links.
+- Fixed `li watch` mixing plain-text status lines into the JSON event stream; all events are now JSON.
+- Fixed `ensureNodeMtime` clobbering user-supplied `mtime:` frontmatter.
+- Fixed `main.zig` writing `cache.json`, `graph.csv`, `graph.json`, and `llm_knowledge.md` to CWD instead of the knowledge-base directory, and hardcoded export dates replaced with the current date.
+- Fixed `#tag` false positives on tokens like `C#language` and `page.com/#anchor` by checking the preceding character.
+- Fixed test flakiness from tests mutating the process CWD via `setCurrentDir`; `findWorkspaceRoot` now accepts a start path and tests use per-module `std.Io.Threaded` instances instead of the shared `global_single_threaded`.
+- Serialized `zig build test` run steps in `build.zig` to avoid cross-binary races on fixed temp filenames.
+
 ## [Unreleased] - 2026-10-04
 
 ### Changed

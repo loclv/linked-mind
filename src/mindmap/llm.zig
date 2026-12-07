@@ -79,7 +79,10 @@ pub const LLMConfig = struct { // ziglint-ignore: Z032
         }
         if (obj.get("max_retries")) |val| {
             if (val == .integer) {
-                config.max_retries = @intCast(val.integer);
+                // Clamp instead of @intCast: out-of-range config values would
+                // otherwise panic on the u3 cast.
+                const r = val.integer;
+                config.max_retries = if (r < 0) 0 else if (r > 7) 7 else @intCast(r);
             }
         }
 
@@ -294,6 +297,9 @@ pub const LLMService = struct { // ziglint-ignore: Z032
             var resp_reader = resp.reader(&transfer_buf);
             var resp_list: std.ArrayList(u8) = .empty;
             defer resp_list.deinit(self.allocator);
+            // 10MB cap on response bodies — a misbehaving endpoint should not
+            // be able to exhaust memory.
+            const max_response_bytes = 10 * 1024 * 1024;
             while (true) {
                 const n = resp_reader.readSliceShort(&transfer_buf) catch |err| {
                     std.log.err("Failed to read response body: {any}", .{err});
@@ -301,6 +307,10 @@ pub const LLMService = struct { // ziglint-ignore: Z032
                 };
                 if (n == 0) break;
                 try resp_list.appendSlice(self.allocator, transfer_buf[0..n]);
+                if (resp_list.items.len > max_response_bytes) {
+                    std.log.err("LLM response exceeded {d} bytes", .{max_response_bytes});
+                    return error.ResponseTooLarge;
+                }
             }
 
             return LLMResponse.fromJson(self.allocator, resp_list.items);
@@ -394,7 +404,7 @@ test "LLMResponse: parse from JSON" {
 
 test "LLMConfig: load from JSON file" {
     const alloc = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const json_content =

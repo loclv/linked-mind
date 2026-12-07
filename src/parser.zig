@@ -276,10 +276,20 @@ pub const Parser = struct {
                 var star_count: usize = 0;
                 while (star_count < trimmed.len and trimmed[star_count] == '*') : (star_count += 1) {}
                 if (star_count > 0 and star_count < trimmed.len and trimmed[star_count] == ' ') {
-                    if (std.mem.endsWith(u8, trimmed, ":") and trimmed.len > star_count + 2) {
-                        if (std.mem.findScalarLast(u8, trimmed[0 .. trimmed.len - 1], ':')) |last_colon| {
-                            const tags_part = trimmed[last_colon .. trimmed.len];
-                            var tags_it = std.mem.tokenizeScalar(u8, tags_part, ':');
+                    // Org heading tags are a trailing :tag1:tag2: group. Walk left
+                    // over the tag charset to find where the group starts; it must
+                    // begin with ':' so plain text ending in ':' is not misread.
+                    if (std.mem.endsWith(u8, trimmed, ":")) {
+                        var s = trimmed.len;
+                        while (s > 0) {
+                            const c = trimmed[s - 1];
+                            const is_tag_char = std.ascii.isAlphanumeric(c) or
+                                c == '_' or c == '@' or c == '#' or c == '%' or c == ':' or c == '-';
+                            if (!is_tag_char) break;
+                            s -= 1;
+                        }
+                        if (s < trimmed.len and trimmed[s] == ':') {
+                            var tags_it = std.mem.tokenizeScalar(u8, trimmed[s..], ':');
                             while (tags_it.next()) |tag| {
                                 const trimmed_tag = std.mem.trim(u8, tag, " ");
                                 if (trimmed_tag.len > 0) {
@@ -317,7 +327,8 @@ pub const Parser = struct {
                     i = end + 1;
                 }
             } else if (content[i] == '#') {
-                if (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' ' or content[i + 1] == '+')) {
+                if ((i > 0 and !std.ascii.isWhitespace(content[i - 1])) or
+                    (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' ' or content[i + 1] == '+'))) {
                     continue;
                 }
                 const start = i + 1;
@@ -385,7 +396,10 @@ pub const Parser = struct {
                     i = end + 1;
                 }
             } else if (content[i] == '#') {
-                if (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' ')) {
+                // A tag needs whitespace (or start of content) before '#',
+                // otherwise 'C#lang' and 'page/#anchor' become bogus tags.
+                if ((i > 0 and !std.ascii.isWhitespace(content[i - 1])) or
+                    (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' '))) {
                     continue;
                 }
                 const start = i + 1;
@@ -570,7 +584,10 @@ pub const Parser = struct {
                     i = end + 1;
                 }
             } else if (content[i] == '#') {
-                if (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' ')) {
+                // A tag needs whitespace (or start of content) before '#',
+                // otherwise 'C#lang' and 'page/#anchor' become bogus tags.
+                if ((i > 0 and !std.ascii.isWhitespace(content[i - 1])) or
+                    (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' '))) {
                     continue;
                 }
                 const start = i + 1;
@@ -685,8 +702,11 @@ pub const Parser = struct {
                 // Limitation: "# heading" (H1 with space) correctly skipped,
                 // but "#heading" (tag-like) would be extracted as tag.
                 // This matches Obsidian behavior.
-                if (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' ')) {
-                    // Markdown header, not a tag
+                // A tag also needs whitespace (or start of content) before '#',
+                // otherwise 'C#lang' and 'page/#anchor' become bogus tags.
+                if ((i > 0 and !std.ascii.isWhitespace(content[i - 1])) or
+                    (i + 1 < content.len and (content[i + 1] == '#' or content[i + 1] == ' '))) {
+                    // Markdown header or mid-word '#', not a tag
                     continue;
                 }
 
@@ -712,7 +732,7 @@ pub const Parser = struct {
 // Naming convention: "Parser: <feature> <variant>"
 // Tests verify both happy path and edge cases/limitations.
 
-var test_threaded_io = std.Io.Threaded.global_single_threaded;
+var test_threaded_io = std.Io.Threaded.init_single_threaded;
 fn getTestIo() std.Io {
     return test_threaded_io.io();
 }
@@ -1134,6 +1154,25 @@ test "Parser: Org-mode format support" {
     try std.testing.expectEqualStrings("wikilink", node.links.items[0].target);
     try std.testing.expectEqualStrings("target", node.links.items[1].target);
     try std.testing.expectEqualStrings("nature", node.links.items[1].nature.?);
+}
+
+test "Parser: Org-mode heading with multiple tags" {
+    const allocator = std.testing.allocator;
+    var parser = Parser.init(allocator, getTestIo());
+
+    const content =
+        \\* Heading Title :alpha:beta:gamma:
+        \\* Plain Heading:
+        \\* Another :single:
+    ;
+    var node = try parser.parseOrgContent("test.org", content);
+    defer node.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 4), node.tags.items.len);
+    try std.testing.expectEqualStrings("alpha", node.tags.items[0]);
+    try std.testing.expectEqualStrings("beta", node.tags.items[1]);
+    try std.testing.expectEqualStrings("gamma", node.tags.items[2]);
+    try std.testing.expectEqualStrings("single", node.tags.items[3]);
 }
 
 test "Parser: Plain Text format support" {

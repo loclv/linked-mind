@@ -41,13 +41,23 @@ pub fn extractHeadings(alloc: std.mem.Allocator, content: []const u8) ![]Heading
 
     var lines = std.mem.splitScalar(u8, content, '\n');
     var line_num: usize = 1;
+    var in_fence = false;
     while (lines.next()) |line| : (line_num += 1) {
         const trimmed = std.mem.trim(u8, line, " \r\t");
+        // Track fenced code blocks so '#' lines inside them are not headings.
+        if (std.mem.startsWith(u8, trimmed, "```") or std.mem.startsWith(u8, trimmed, "~~~")) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if (in_fence) continue;
         if (trimmed.len > 0 and trimmed[0] == '#') {
             var level: u8 = 0;
             for (trimmed) |c| {
                 if (c == '#') level += 1 else break;
             }
+            // Markdown headings require whitespace after the '#' run;
+            // '#tag'-style lines are not headings.
+            if (level >= trimmed.len or (trimmed[level] != ' ' and trimmed[level] != '\t')) continue;
             const title = std.mem.trim(u8, trimmed[level..], " \r\t");
             if (title.len == 0) continue;
             if (std.mem.eql(u8, title, "---")) continue;
@@ -91,9 +101,20 @@ pub fn buildHeadingTree(alloc: std.mem.Allocator, content: []const u8) !ConceptN
 
     try all_nodes.append(alloc, try ConceptNode.init(alloc, "doc", "Document", "", 0, 1, total_lines));
 
-    for (headings) |h| {
+    for (headings, 0..) |h, idx| {
         const rel_level = h.level -| root_level + 1;
-        try all_nodes.append(alloc, try ConceptNode.init(alloc, h.id, h.title, "", rel_level, h.line, total_lines));
+        // A section ends just before the next heading of the same or higher
+        // level; using total_lines for every node would make assembled LLM
+        // context span the whole document.
+        var source_end = total_lines;
+        var j = idx + 1;
+        while (j < headings.len) : (j += 1) {
+            if (headings[j].level <= h.level) {
+                source_end = headings[j].line -| 1;
+                break;
+            }
+        }
+        try all_nodes.append(alloc, try ConceptNode.init(alloc, h.id, h.title, "", rel_level, h.line, source_end));
     }
 
     // Build parent index table: parent_idx[i] = parent index for all_nodes[i]

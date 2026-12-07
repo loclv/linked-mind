@@ -423,7 +423,7 @@ pub const QueryEngine = struct {
             .{ .role = "user", .content = user_msg },
         };
 
-        var llm_req = LLMRequest.init(messages[0..], "gpt-4o", 0.3);
+        var llm_req = LLMRequest.init(messages[0..], llm.config.model, 0.3);
         var llm_resp = try llm.chat(&llm_req);
         defer llm_resp.deinit(self.allocator);
 

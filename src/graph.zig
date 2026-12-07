@@ -111,14 +111,36 @@ pub const Graph = struct {
         return writer.toOwnedSlice();
     }
 
-    pub fn findNodeByTitle(self: *Graph, title: []const u8) ?*parser.Node {
-        var it = self.nodes.iterator();
-        while (it.next()) |entry| {
-            if (std.mem.indexOf(u8, entry.value_ptr.title, title) != null) {
-                return entry.value_ptr;
+    /// Strip a known document extension (.md/.org/.txt/.pdf) from a title so
+    /// that `[[Note]]` matches a node titled `Note.md`.
+    fn titleWithoutExt(title: []const u8) []const u8 {
+        const exts = [_][]const u8{ ".md", ".org", ".txt", ".pdf" };
+        for (exts) |ext| {
+            if (std.mem.endsWith(u8, title, ext)) {
+                return title[0 .. title.len - ext.len];
             }
         }
-        return null;
+        return title;
+    }
+
+    /// Resolve a node by title. Exact matches (full title or title without
+    /// extension) win; substring matching is only a last-resort fallback so
+    /// that short link targets like [[A]] cannot silently bind to "Apple".
+    pub fn findNodeByTitle(self: *Graph, title: []const u8) ?*parser.Node {
+        var fuzzy: ?*parser.Node = null;
+        var it = self.nodes.iterator();
+        while (it.next()) |entry| {
+            const node_title = entry.value_ptr.title;
+            if (std.mem.eql(u8, node_title, title) or
+                std.mem.eql(u8, titleWithoutExt(node_title), title))
+            {
+                return entry.value_ptr;
+            }
+            if (fuzzy == null and std.mem.indexOf(u8, node_title, title) != null) {
+                fuzzy = entry.value_ptr;
+            }
+        }
+        return fuzzy;
     }
 
     pub fn findShortestPath(self: *Graph, start_title: []const u8, end_title: []const u8) !?[]const []const u8 {

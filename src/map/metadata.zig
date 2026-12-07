@@ -618,7 +618,7 @@ test "jsTsKind: maps extensions to specific language names" {
 
 test "fileMetadata: fallback descriptions for JS/TS family" {
     const alloc = std.testing.allocator;
-    var threaded = std.Io.Threaded.global_single_threaded;
+    var threaded = std.Io.Threaded.init_single_threaded;
     const io = threaded.io();
 
     var base = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});

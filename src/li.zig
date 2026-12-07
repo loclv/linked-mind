@@ -112,7 +112,16 @@ fn initWorkspace(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !vo
 }
 
 fn findWorkspaceRoot(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
-    var current_path = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(cwd);
+    return findWorkspaceRootFrom(allocator, io, cwd);
+}
+
+/// Walk up from `start_path` looking for a `.li` directory. Taking the start
+/// path as a parameter keeps tests free of `setCurrentDir`, which is process-
+/// global and races with parallel test threads.
+fn findWorkspaceRootFrom(allocator: std.mem.Allocator, io: std.Io, start_path: []const u8) ![:0]u8 {
+    var current_path = try allocator.dupeZ(u8, start_path);
     errdefer allocator.free(current_path);
 
     while (true) {
@@ -135,19 +144,108 @@ fn findWorkspaceRoot(allocator: std.mem.Allocator, io: std.Io) ![:0]u8 {
 }
 
 fn ensureNodeMtime(allocator: std.mem.Allocator, node: *parser.Node, mtime: i128) !void {
+    // Do not clobber a user-supplied `mtime:` frontmatter value.
+    if (node.metadata.contains("mtime")) return;
+
     const mtime_ms = @divTrunc(mtime, 1000000);
     const mtime_str = try std.fmt.allocPrint(allocator, "{d}", .{mtime_ms});
-    errdefer allocator.free(mtime_str);
 
     const key = try allocator.dupe(u8, "mtime");
     errdefer allocator.free(key);
 
-    if (node.metadata.getPtr("mtime")) |val_ptr| {
-        allocator.free(val_ptr.*);
-        val_ptr.* = mtime_str;
-        allocator.free(key);
+    try node.metadata.put(key, mtime_str);
+}
+
+/// True when any path segment is hidden (starts with '.'). Checking every
+/// segment — not just the first — keeps nested hidden dirs like `docs/.x/y.md`
+/// out of scans while still allowing root files like `.lite.md`.
+fn isHiddenPath(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len > 0 and seg[0] == '.') return true;
+    }
+    return false;
+}
+
+/// Current UTC date as "YYYY-MM-DD" for export headers.
+fn currentDateStr(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const secs = std.Io.Timestamp.now(io, .real).toSeconds();
+    const epoch_day = (std.time.epoch.EpochSeconds{ .secs = @intCast(secs) }).getEpochDay();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        year_day.year,
+        @as(u64, @intFromEnum(month_day.month) + 1),
+        @as(u64, month_day.day_index + 1),
+    });
+}
+
+/// Join argv fragments with single spaces so multi-word titles/queries work
+/// when the caller did not quote them as one argument.
+fn joinArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (args, 0..) |a, i| {
+        if (i > 0) try out.append(allocator, ' ');
+        try out.appendSlice(allocator, a);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+const ScanContext = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    ws_root: []const u8,
+    kb_dir: std.Io.Dir,
+    kb_parser: *parser.Parser,
+    kb_graph: *graph.Graph,
+    kb_cache: *cache.Cache,
+    new_cache: *cache.Cache,
+};
+
+/// Process one scanned file: reuse the cache entry when mtime/hash match,
+/// otherwise parse fresh. Errors propagate so the caller can skip the file
+/// instead of aborting the whole scan.
+fn processScanFile(ctx: ScanContext, entry_path: []const u8) !void {
+    const allocator = ctx.allocator;
+    const io = ctx.io;
+    const absolute_path = try std.fs.path.join(allocator, &[_][]const u8{ ctx.ws_root, entry_path });
+    defer allocator.free(absolute_path);
+
+    const stat = try ctx.kb_dir.statFile(io, entry_path, .{});
+    const mtime = @as(i128, stat.mtime.toNanoseconds());
+
+    var cached_entry: ?*cache.CacheEntry = null;
+    if (ctx.kb_cache.entries.getPtr(absolute_path)) |cached| {
+        if (cached.mtime == mtime) {
+            cached_entry = cached;
+        } else {
+            const hash = try calculateHash(io, absolute_path);
+            if (std.mem.eql(u8, &hash, &cached.hash)) {
+                cached_entry = cached;
+                cached_entry.?.*.mtime = mtime;
+            }
+        }
+    }
+
+    if (cached_entry) |ce| {
+        try ensureNodeMtime(allocator, &ce.node, mtime);
+        try ctx.kb_graph.addNode(try ce.node.clone(allocator));
+        try ctx.new_cache.entries.put(try allocator.dupe(u8, absolute_path), .{
+            .mtime = ce.mtime,
+            .hash = ce.hash,
+            .node = try ce.node.clone(allocator),
+        });
     } else {
-        try node.metadata.put(key, mtime_str);
+        var node = try ctx.kb_parser.parseFile(absolute_path);
+        const hash = try calculateHash(io, absolute_path);
+        try ensureNodeMtime(allocator, &node, mtime);
+        try ctx.kb_graph.addNode(try node.clone(allocator));
+        try ctx.new_cache.entries.put(try allocator.dupe(u8, absolute_path), .{
+            .mtime = mtime,
+            .hash = hash,
+            .node = node,
+        });
     }
 }
 
@@ -201,52 +299,26 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
     defer walker.deinit();
 
     while (try walker.next(io)) |entry| {
-        // Skip .li and other hidden dirs
-        if (std.mem.startsWith(u8, entry.path, ".li") or std.mem.startsWith(u8, entry.path, ".")) continue;
+        if (isHiddenPath(entry.path)) continue;
 
         const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
             std.mem.endsWith(u8, entry.basename, ".org") or
             std.mem.endsWith(u8, entry.basename, ".txt") or
             std.mem.endsWith(u8, entry.basename, ".pdf");
         if (entry.kind == .file and is_supported) {
-            const absolute_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, entry.path });
-            defer allocator.free(absolute_path);
-
-            const stat = try kb_dir.statFile(io, entry.path, .{});
-            const mtime = @as(i128, stat.mtime.toNanoseconds());
-
-            var cached_entry: ?*cache.CacheEntry = null;
-            if (kb_cache.entries.getPtr(absolute_path)) |cached| {
-                if (cached.mtime == mtime) {
-                    cached_entry = cached;
-                } else {
-                    const hash = try calculateHash(io, absolute_path);
-                    if (std.mem.eql(u8, &hash, &cached.hash)) {
-                        cached_entry = cached;
-                        cached_entry.?.*.mtime = mtime;
-                    }
-                }
-            }
-
-            if (cached_entry) |ce| {
-                try ensureNodeMtime(allocator, &ce.node, mtime);
-                try kb_graph.addNode(try ce.node.clone(allocator));
-                try new_cache.entries.put(try allocator.dupe(u8, absolute_path), .{
-                    .mtime = ce.mtime,
-                    .hash = ce.hash,
-                    .node = try ce.node.clone(allocator),
-                });
-            } else {
-                var node = try kb_parser.parseFile(absolute_path);
-                const hash = try calculateHash(io, absolute_path);
-                try ensureNodeMtime(allocator, &node, mtime);
-                try kb_graph.addNode(try node.clone(allocator));
-                try new_cache.entries.put(try allocator.dupe(u8, absolute_path), .{
-                    .mtime = mtime,
-                    .hash = hash,
-                    .node = node,
-                });
-            }
+            processScanFile(.{
+                .allocator = allocator,
+                .io = io,
+                .ws_root = ws_root,
+                .kb_dir = kb_dir,
+                .kb_parser = &kb_parser,
+                .kb_graph = &kb_graph,
+                .kb_cache = &kb_cache,
+                .new_cache = &new_cache,
+            }, entry.path) catch |err| {
+                std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                continue;
+            };
         }
     }
 
@@ -265,7 +337,9 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
         var bundle = std.Io.Writer.Allocating.init(allocator);
         defer bundle.deinit();
 
-        try bundle.writer.print("# LLM Knowledge Bundle\nGenerated on: 2026-04-10\n", .{});
+        const today = try currentDateStr(allocator, io);
+        defer allocator.free(today);
+        try bundle.writer.print("# LLM Knowledge Bundle\nGenerated on: {s}\n", .{today});
         if (filter_tag) |t| try bundle.writer.print("Filter Tag: {s}\n", .{t});
         if (filter_status) |s| try bundle.writer.print("Filter Status: {s}\n", .{s});
         try bundle.writer.print("\n", .{});
@@ -319,7 +393,9 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
     } else if (std.mem.eql(u8, cmd, "clusters")) {
         const csv = try kb_graph.generateMapCsv();
         defer allocator.free(csv);
-        const csv_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, "map.csv" });
+        // Written as graph.csv: map.csv is owned by the docs index map
+        // (updateGraphAndExport / `li serve`), which uses a different schema.
+        const csv_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, "graph.csv" });
         defer allocator.free(csv_path);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = csv_path, .data = csv });
         std.debug.print("Map written to {s}\n", .{csv_path});
@@ -340,7 +416,8 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
             std.debug.print("Usage: li similar <title>\n", .{});
             return;
         }
-        const target = args[0];
+        const target = try joinArgs(allocator, args);
+        defer allocator.free(target);
         const sims = try kb_graph.findSimilarNodes(target, 5);
         defer allocator.free(sims);
         for (sims) |sim| std.debug.print("- {s} ({d:.4})\n", .{ sim.node.title, sim.score });
@@ -398,7 +475,8 @@ fn runCommand(allocator: std.mem.Allocator, io: std.Io, cmd: []const u8, ws_root
                 std.debug.print("Usage: li mind query \"<question>\"\n", .{});
                 return;
             }
-            const question = args[1];
+            const question = try joinArgs(allocator, args[1..]);
+            defer allocator.free(question);
             const map_path = try std.fs.path.join(allocator, &.{ ws_root, "mind-map.json" });
             defer allocator.free(map_path);
             const json_str = std.Io.Dir.cwd().readFileAlloc(io, map_path, allocator, .unlimited) catch |err| {
@@ -699,6 +777,20 @@ fn startServer(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, po
             } else try allocator.dupe(u8, "");
             defer allocator.free(type_decoded);
 
+            // Reject parameters that would produce malformed markdown links.
+            const params_clean = !(std.mem.indexOfAny(u8, source_decoded, "[]\n\r") != null or
+                std.mem.indexOfAny(u8, target_decoded, "[]\n\r") != null or
+                std.mem.indexOfAny(u8, type_decoded, "[]\n\r") != null);
+            if (!params_clean) {
+                serveJsonError(&conn_writer.interface, "Invalid characters in link parameters") catch |se_err| {
+                    log.err("Failed to serve JSON error: {any}", .{se_err});
+                };
+                conn_writer.interface.flush() catch |flush_err| {
+                    log.err("Failed to flush connection: {any}", .{flush_err});
+                };
+                continue;
+            }
+
             // Locate node path from cache
             const cache_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, ".li", "cache.json" });
             defer allocator.free(cache_path);
@@ -747,8 +839,8 @@ fn startServer(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, po
                 };
                 const size = file_stat.size;
 
-                const append_str = if (type_decoded.len > 0)
-                    std.fmt.allocPrint(allocator, "\n\n[[{s}::{s}]]", .{ type_decoded, target_decoded }) catch |err| {
+                const link_inner = if (type_decoded.len > 0)
+                    std.fmt.allocPrint(allocator, "[[{s}::{s}]]", .{ type_decoded, target_decoded }) catch |err| {
                         log.err("Alloc print failed: {any}", .{err});
                         serveJsonError(&conn_writer.interface, "Out of memory") catch |se_err| {
                             log.err("Failed to serve JSON error: {any}", .{se_err});
@@ -759,7 +851,7 @@ fn startServer(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, po
                         continue;
                     }
                 else
-                    std.fmt.allocPrint(allocator, "\n\n[[{s}]]", .{ target_decoded }) catch |err| {
+                    std.fmt.allocPrint(allocator, "[[{s}]]", .{ target_decoded }) catch |err| {
                         log.err("Alloc print failed: {any}", .{err});
                         serveJsonError(&conn_writer.interface, "Out of memory") catch |se_err| {
                             log.err("Failed to serve JSON error: {any}", .{se_err});
@@ -769,18 +861,35 @@ fn startServer(allocator: std.mem.Allocator, io: std.Io, ws_root: []const u8, po
                         };
                         continue;
                     };
-                defer allocator.free(append_str);
+                defer allocator.free(link_inner);
 
-                file.writePositionalAll(io, append_str, size) catch |err| {
-                    log.err("Failed to write to file: {any}", .{err});
-                    serveJsonError(&conn_writer.interface, "Failed to write new relationship to disk") catch |se_err| {
-                        log.err("Failed to serve JSON error: {any}", .{se_err});
+                // Skip the write when the exact link already exists so repeated
+                // clicks do not pile up duplicate relationships.
+                var already_linked = false;
+                if (size > 0) {
+                    const existing = allocator.alloc(u8, size) catch null;
+                    if (existing) |buf| {
+                        defer allocator.free(buf);
+                        const n = file.readPositionalAll(io, buf, 0) catch 0;
+                        already_linked = std.mem.indexOf(u8, buf[0..n], link_inner) != null;
+                    }
+                }
+
+                if (!already_linked) {
+                    const append_str = try std.fmt.allocPrint(allocator, "\n\n{s}", .{link_inner});
+                    defer allocator.free(append_str);
+
+                    file.writePositionalAll(io, append_str, size) catch |err| {
+                        log.err("Failed to write to file: {any}", .{err});
+                        serveJsonError(&conn_writer.interface, "Failed to write new relationship to disk") catch |se_err| {
+                            log.err("Failed to serve JSON error: {any}", .{se_err});
+                        };
+                        conn_writer.interface.flush() catch |flush_err| {
+                            log.err("Failed to flush connection: {any}", .{flush_err});
+                        };
+                        continue;
                     };
-                    conn_writer.interface.flush() catch |flush_err| {
-                        log.err("Failed to flush connection: {any}", .{flush_err});
-                    };
-                    continue;
-                };
+                }
 
                 // Re-export graph immediately
                 updateGraphAndExport(allocator, io, ws_root) catch |err| {
@@ -1045,7 +1154,7 @@ fn updateGraphAndExport(allocator: std.mem.Allocator, io: std.Io, ws_root: []con
 
     while (try walker.next(io)) |entry| {
         // Skip metadata storage (.li) and git/hidden folders to avoid noise and cycles.
-        if (std.mem.startsWith(u8, entry.path, ".li") or std.mem.startsWith(u8, entry.path, ".")) continue;
+        if (isHiddenPath(entry.path)) continue;
 
         const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
             std.mem.endsWith(u8, entry.basename, ".org") or
@@ -1055,11 +1164,11 @@ fn updateGraphAndExport(allocator: std.mem.Allocator, io: std.Io, ws_root: []con
             const absolute_path = try std.fs.path.join(allocator, &[_][]const u8{ ws_root, entry.path });
             defer allocator.free(absolute_path);
 
-            // We catch FileNotFound here to survive file renames or rapid deletes
-            // happening concurrently while the walker is traversing.
+            // Tolerate per-file failures (races, oversized files, parse errors)
+            // so one bad file cannot abort the whole rescan.
             const stat = kb_dir.statFile(io, entry.path, .{}) catch |err| {
-                if (err == error.FileNotFound) continue;
-                return err;
+                std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                continue;
             };
             const mtime = @as(i128, stat.mtime.toNanoseconds());
 
@@ -1071,8 +1180,8 @@ fn updateGraphAndExport(allocator: std.mem.Allocator, io: std.Io, ws_root: []con
                     // Double-check using content hash to prevent invalidating the cache
                     // on non-structural updates (like touch or external program edits).
                     const hash = calculateHash(io, absolute_path) catch |err| {
-                        if (err == error.FileNotFound) continue;
-                        return err;
+                        std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                        continue;
                     };
                     if (std.mem.eql(u8, &hash, &cached.hash)) {
                         cached_entry = cached;
@@ -1091,13 +1200,13 @@ fn updateGraphAndExport(allocator: std.mem.Allocator, io: std.Io, ws_root: []con
                 });
             } else {
                 var node = kb_parser.parseFile(absolute_path) catch |err| {
-                    if (err == error.FileNotFound) continue;
-                    return err;
+                    std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                    continue;
                 };
                 const hash = calculateHash(io, absolute_path) catch |err| {
                     node.deinit(allocator);
-                    if (err == error.FileNotFound) continue;
-                    return err;
+                    std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                    continue;
                 };
                 try ensureNodeMtime(allocator, &node, mtime);
                 try kb_graph.addNode(try node.clone(allocator));
@@ -1186,6 +1295,25 @@ fn updateGraphAndExport(allocator: std.mem.Allocator, io: std.Io, ws_root: []con
 
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_json_path, .data = out_json });
         }
+
+        // 3. Rebuild map.toon so `li serve`'s /map.toon stays in sync with map.csv/map.json
+        {
+            var toon_writer = std.Io.Writer.Allocating.init(allocator);
+            defer toon_writer.deinit();
+
+            try toon_writer.writer.print("[{d}]:\n", .{entries.items.len});
+            for (entries.items) |e| {
+                try e.writeToon(&toon_writer.writer, 4, true);
+            }
+
+            const out_toon = try toon_writer.toOwnedSlice();
+            defer allocator.free(out_toon);
+
+            const map_toon_path = try std.fs.path.join(allocator, &.{ ws_root, "map.toon" });
+            defer allocator.free(map_toon_path);
+
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = map_toon_path, .data = out_toon });
+        }
     } else |err| {
         if (err != error.FileNotFound) {
             return err;
@@ -1212,7 +1340,7 @@ fn watchWorkspace(allocator: std.mem.Allocator, io: std.Io, watch_path: []const 
         var walker = try watch_dir.walk(allocator);
         defer walker.deinit();
         while (try walker.next(io)) |entry| {
-            if (std.mem.startsWith(u8, entry.path, ".li") or std.mem.startsWith(u8, entry.path, ".")) continue;
+            if (isHiddenPath(entry.path)) continue;
 
             const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
                 std.mem.endsWith(u8, entry.basename, ".org") or
@@ -1234,11 +1362,11 @@ fn watchWorkspace(allocator: std.mem.Allocator, io: std.Io, watch_path: []const 
 
     // Trigger an initial graph build at startup. This guarantees that graph.json perfectly
     // matches the filesystem state before the first polling update checks occur.
-    std.debug.print("Initializing/Rebuilding graph...\n", .{});
+    std.debug.print("{{\"event\": \"status\", \"message\": \"Initializing/Rebuilding graph...\"}}\n", .{});
     try updateGraphAndExport(allocator, io, watch_path);
-    std.debug.print("Graph initialized. graph.json written to workspace root.\n", .{});
+    std.debug.print("{{\"event\": \"status\", \"message\": \"Graph initialized. graph.json written to workspace root.\"}}\n", .{});
 
-    std.debug.print("Watching {s} for changes... (Press Ctrl+C to stop)\n", .{watch_path});
+    std.debug.print("{{\"event\": \"status\", \"message\": \"Watching for changes... (Press Ctrl+C to stop)\"}}\n", .{});
 
     while (true) {
         var current_files = std.StringHashMap(i128).init(allocator);
@@ -1249,7 +1377,7 @@ fn watchWorkspace(allocator: std.mem.Allocator, io: std.Io, watch_path: []const 
         }
 
         var watch_dir = std.Io.Dir.openDirAbsolute(io, watch_path, .{ .iterate = true }) catch |err| {
-            std.debug.print("Error opening watch directory: {any}\n", .{err});
+            std.debug.print("{{\"event\": \"error\", \"message\": \"Error opening watch directory: {s}\"}}\n", .{@errorName(err)});
             try std.Io.sleep(io, std.Io.Duration.fromSeconds(1), .awake);
             continue;
         };
@@ -1259,7 +1387,7 @@ fn watchWorkspace(allocator: std.mem.Allocator, io: std.Io, watch_path: []const 
         defer walker.deinit();
 
         while (try walker.next(io)) |entry| {
-            if (std.mem.startsWith(u8, entry.path, ".li") or std.mem.startsWith(u8, entry.path, ".")) continue;
+            if (isHiddenPath(entry.path)) continue;
 
             const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
                 std.mem.endsWith(u8, entry.basename, ".org") or
@@ -1319,11 +1447,11 @@ fn watchWorkspace(allocator: std.mem.Allocator, io: std.Io, watch_path: []const 
         // We wrap updateGraphAndExport in a catch block here so that syntax errors
         // or half-written temporary files do not crash the watch daemon process.
         if (changed) {
-            std.debug.print("Rebuilding graph...\n", .{});
+            std.debug.print("{{\"event\": \"status\", \"message\": \"Rebuilding graph...\"}}\n", .{});
             updateGraphAndExport(allocator, io, watch_path) catch |err| {
-                std.debug.print("Error rebuilding graph: {any}\n", .{err});
+                std.debug.print("{{\"event\": \"error\", \"message\": \"Error rebuilding graph: {s}\"}}\n", .{@errorName(err)});
             };
-            std.debug.print("Graph rebuilt and graph.json updated.\n", .{});
+            std.debug.print("{{\"event\": \"status\", \"message\": \"Graph rebuilt and graph.json updated.\"}}\n", .{});
         }
 
         // Update known_files
@@ -1397,7 +1525,7 @@ fn createTempDir(allocator: std.mem.Allocator, io: std.Io) !struct { dir: std.Io
 
 test "li: initWorkspace creates .li directory" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);
@@ -1423,7 +1551,7 @@ test "li: initWorkspace creates .li directory" {
 
 test "li: initWorkspace reinit on existing .li returns ok" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);
@@ -1444,7 +1572,7 @@ test "li: initWorkspace reinit on existing .li returns ok" {
 
 test "li: findWorkspaceRoot finds .li in current dir" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);
@@ -1460,31 +1588,18 @@ test "li: findWorkspaceRoot finds .li in current dir" {
     // Create .li in temp dir
     try initWorkspace(allocator, io, tmp.path);
 
-    const original_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(original_dir);
-
-    var tmp_dir = try std.Io.Dir.cwd().openDir(io, tmp.path, .{});
-    defer tmp_dir.close(io);
-
-    try std.process.setCurrentDir(io, tmp_dir);
-    defer {
-        var orig = std.Io.Dir.openDirAbsolute(io, original_dir, .{}) catch unreachable;
-        std.process.setCurrentDir(io, orig) catch {};
-        orig.close(io);
-    }
-
-    const root = try findWorkspaceRoot(allocator, io);
-    defer allocator.free(root);
-
     const real_tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp.path, allocator);
     defer allocator.free(real_tmp_path);
+
+    const root = try findWorkspaceRootFrom(allocator, io, real_tmp_path);
+    defer allocator.free(root);
 
     try std.testing.expectEqualStrings(real_tmp_path, root);
 }
 
 test "li: findWorkspaceRoot returns NoWorkspaceFound when no .li exists" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);
@@ -1497,26 +1612,16 @@ test "li: findWorkspaceRoot returns NoWorkspaceFound when no .li exists" {
         } else |_| {}
     }
 
-    const original_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(original_dir);
+    const real_tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp.path, allocator);
+    defer allocator.free(real_tmp_path);
 
-    var tmp_dir = try std.Io.Dir.cwd().openDir(io, tmp.path, .{});
-    defer tmp_dir.close(io);
-
-    try std.process.setCurrentDir(io, tmp_dir);
-    defer {
-        var orig = std.Io.Dir.openDirAbsolute(io, original_dir, .{}) catch unreachable;
-        std.process.setCurrentDir(io, orig) catch {};
-        orig.close(io);
-    }
-
-    const result = findWorkspaceRoot(allocator, io);
+    const result = findWorkspaceRootFrom(allocator, io, real_tmp_path);
     try std.testing.expectError(error.NoWorkspaceFound, result);
 }
 
 test "li: calculateHash returns consistent SHA256" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);
@@ -1550,7 +1655,7 @@ test "li: calculateHash returns consistent SHA256" {
 
 test "li: findWorkspaceRoot finds .li in parent directory" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);
@@ -1573,21 +1678,11 @@ test "li: findWorkspaceRoot finds .li in parent directory" {
     defer sub.close(io);
     try sub.createDir(io, "subdir", .default_dir);
 
-    // cd into subdir and find workspace root (should find .li in parent)
-    const original_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator);
-    defer allocator.free(original_dir);
+    // Walk up from the subdir; should find .li in the temp parent
+    const real_subdir_path = try std.Io.Dir.cwd().realPathFileAlloc(io, subdir_path, allocator);
+    defer allocator.free(real_subdir_path);
 
-    var subdir = try std.Io.Dir.cwd().openDir(io, subdir_path, .{});
-    defer subdir.close(io);
-
-    try std.process.setCurrentDir(io, subdir);
-    defer {
-        var orig = std.Io.Dir.openDirAbsolute(io, original_dir, .{}) catch unreachable;
-        std.process.setCurrentDir(io, orig) catch {};
-        orig.close(io);
-    }
-
-    const root = try findWorkspaceRoot(allocator, io);
+    const root = try findWorkspaceRootFrom(allocator, io, real_subdir_path);
     defer allocator.free(root);
 
     const real_tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp.path, allocator);
@@ -1667,7 +1762,7 @@ test "li: urlDecode tests" {
 
 test "li: add-link endpoint logic" {
     const allocator = std.testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const tmp = try createTempDir(allocator, io);

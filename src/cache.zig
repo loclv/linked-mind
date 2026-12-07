@@ -68,8 +68,16 @@ pub const Cache = struct {
 
             if (file_data != .object) continue;
 
-            const mtime: i128 = if (file_data.object.get("mtime")) |m| @as(i128, m.integer) else 0;
-            const hash_hex = if (file_data.object.get("hash")) |h| h.string else "";
+            // Guard every union access: a hand-edited or stale cache must not
+            // panic the process — malformed entries are skipped instead.
+            const mtime: i128 = if (file_data.object.get("mtime")) |m|
+                (if (m == .integer) @as(i128, m.integer) else 0)
+            else
+                0;
+            const hash_hex = if (file_data.object.get("hash")) |h|
+                (if (h == .string) h.string else "")
+            else
+                "";
 
             var hash: [32]u8 = undefined;
             if (hash_hex.len == 64) {
@@ -91,12 +99,16 @@ pub const Cache = struct {
         }
     }
 
+    fn jsonStr(val: std.json.Value) []const u8 {
+        return if (val == .string) val.string else "";
+    }
+
     fn parseNode(self: *Cache, obj: std.json.ObjectMap, path: []const u8) !parser.Node {
         var node: parser.Node = .{
             .path = try self.allocator.dupe(u8, path),
-            .title = try self.allocator.dupe(u8, if (obj.get("title")) |t| t.string else ""),
-            .id = try self.allocator.dupe(u8, if (obj.get("id")) |i| i.string else ""),
-            .content = try self.allocator.dupe(u8, if (obj.get("content")) |c| c.string else ""),
+            .title = try self.allocator.dupe(u8, if (obj.get("title")) |t| jsonStr(t) else ""),
+            .id = try self.allocator.dupe(u8, if (obj.get("id")) |i| jsonStr(i) else ""),
+            .content = try self.allocator.dupe(u8, if (obj.get("content")) |c| jsonStr(c) else ""),
             .links = .empty,
             .backlinks = .empty,
             .tags = .empty,
@@ -117,7 +129,7 @@ pub const Cache = struct {
             if (links_val == .array) {
                 for (links_val.array.items) |link| {
                     if (link == .object) {
-                        const target = if (link.object.get("target")) |t| t.string else "";
+                        const target = if (link.object.get("target")) |t| jsonStr(t) else "";
                         const nature = if (link.object.get("nature")) |n| (if (n == .string) n.string else null) else null;
 
                         try node.links.append(self.allocator, .{
@@ -220,7 +232,7 @@ pub const Cache = struct {
     }
 };
 
-var test_threaded_io = std.Io.Threaded.global_single_threaded;
+var test_threaded_io = std.Io.Threaded.init_single_threaded;
 fn getTestIo() std.Io {
     return test_threaded_io.io();
 }
@@ -423,6 +435,30 @@ test "Cache: link with null nature" {
     try std.testing.expectEqual(@as(usize, 1), entry.node.links.items.len);
     try std.testing.expectEqualStrings("target_no_nature", entry.node.links.items[0].target);
     try std.testing.expect(entry.node.links.items[0].nature == null);
+}
+
+test "Cache: malformed entry types do not panic" {
+    const allocator = std.testing.allocator;
+
+    const cache_path = "test_malformed_cache.json";
+    var file = try std.Io.Dir.cwd().createFile(getTestIo(), cache_path, .{});
+    defer file.close(getTestIo());
+    defer std.Io.Dir.cwd().deleteFile(getTestIo(), cache_path) catch {};
+    var write_buf: [1024]u8 = undefined;
+    var file_writer = file.writer(getTestIo(), &write_buf);
+    try file_writer.interface.writeAll(
+        \\{"files": {"a.md": {"mtime": "not-a-number", "hash": 42, "node": {"title": 7, "id": null, "content": [], "tags": "x", "links": {}, "metadata": []}}}}
+    );
+    try file_writer.flush();
+
+    var cache = Cache.init(allocator);
+    defer cache.deinit();
+
+    try cache.load(getTestIo(), cache_path);
+    try std.testing.expectEqual(@as(u32, 1), cache.entries.count());
+    const entry = cache.entries.get("a.md").?;
+    try std.testing.expectEqual(@as(i128, 0), entry.mtime);
+    try std.testing.expectEqualStrings("", entry.node.title);
 }
 
 test "Cache: entry with special characters in content" {

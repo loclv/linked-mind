@@ -10,7 +10,8 @@
 //!   - Glob wildcards `*` and `**`
 //!   - Directory-only patterns ending in `/`
 //!   - Anchored patterns starting with `/`
-//!   - Negation patterns starting with `!` (planned; currently skipped)
+//!   - Negation patterns starting with `!` (last matching pattern wins)
+//!   - `*` does not cross `/`; `**` does (with `**/` matching zero dirs)
 const std = @import("std");
 const log = std.log.scoped(.gitignore);
 
@@ -18,6 +19,7 @@ pub const GitignorePattern = struct {
     pattern: []const u8,
     is_dir_only: bool,
     is_anchored: bool,
+    negated: bool,
 };
 
 pub const Gitignore = struct {
@@ -59,6 +61,12 @@ pub const Gitignore = struct {
 
                 var is_dir_only = false;
                 var is_anchored = false;
+                var negated = false;
+
+                if (std.mem.startsWith(u8, trimmed, "!")) {
+                    negated = true;
+                    trimmed = trimmed[1..];
+                }
 
                 if (std.mem.endsWith(u8, trimmed, "/")) {
                     is_dir_only = true;
@@ -76,6 +84,7 @@ pub const Gitignore = struct {
                     .pattern = try alloc.dupe(u8, trimmed),
                     .is_dir_only = is_dir_only,
                     .is_anchored = is_anchored,
+                    .negated = negated,
                 });
             }
         }
@@ -112,35 +121,60 @@ pub const Gitignore = struct {
             }
         }
 
+        // Last matching pattern wins, like real gitignore: a later negation
+        // (`!foo`) re-includes a path excluded by an earlier pattern.
+        var ignored = false;
         for (self.patterns.items) |p| {
             if (p.is_dir_only and !is_dir) continue;
 
+            var matched = false;
             if (p.is_anchored) {
-                if (globMatch(p.pattern, rel_path)) return true;
-                if (std.mem.startsWith(u8, rel_path, p.pattern)) {
-                    if (rel_path.len > p.pattern.len and rel_path[p.pattern.len] == '/') {
-                        return true;
+                matched = globMatch(p.pattern, rel_path) or
+                    (std.mem.startsWith(u8, rel_path, p.pattern) and
+                        rel_path.len > p.pattern.len and rel_path[p.pattern.len] == '/');
+            } else {
+                matched = globMatch(p.pattern, rel_path);
+                if (!matched) {
+                    var segments = std.mem.splitScalar(u8, rel_path, '/');
+                    while (segments.next()) |seg| {
+                        if (globMatch(p.pattern, seg)) {
+                            matched = true;
+                            break;
+                        }
                     }
                 }
-            } else {
-                if (globMatch(p.pattern, rel_path)) return true;
-                var segments = std.mem.splitScalar(u8, rel_path, '/');
-                while (segments.next()) |seg| {
-                    if (globMatch(p.pattern, seg)) return true;
-                }
             }
+            if (matched) ignored = !p.negated;
         }
 
-        return false;
+        return ignored;
     }
 };
 
 fn globMatch(pattern: []const u8, input: []const u8) bool {
     if (pattern.len == 0) return input.len == 0;
     if (pattern[0] == '*') {
-        if (pattern.len == 1) return true;
+        if (pattern.len > 1 and pattern[1] == '*') {
+            // Globstar crosses '/'. A trailing '/**/'-style separator may also
+            // match zero directories, so `a/**/b` matches `a/b`.
+            const rest = pattern[2..];
+            const zero_dir_rest: ?[]const u8 = if (rest.len > 0 and rest[0] == '/') rest[1..] else null;
+            var i: usize = 0;
+            while (i <= input.len) : (i += 1) {
+                if (globMatch(rest, input[i..])) return true;
+                if (zero_dir_rest) |zr| {
+                    if (globMatch(zr, input[i..])) return true;
+                }
+            }
+            return false;
+        }
+        if (pattern.len == 1) {
+            // A lone '*' matches anything except a path separator.
+            return std.mem.indexOfScalar(u8, input, '/') == null;
+        }
         var i: usize = 0;
         while (i <= input.len) : (i += 1) {
+            if (i > 0 and input[i - 1] == '/') break;
             if (globMatch(pattern[1..], input[i..])) return true;
         }
         return false;
@@ -160,12 +194,18 @@ test "globMatch tests" {
     try std.testing.expect(globMatch("*cache", "zig-cache"));
     try std.testing.expect(globMatch("a*b*c", "abbbc"));
     try std.testing.expect(!globMatch("a*b*c", "abbbd"));
+    // '*' must not cross '/', '**' must
+    try std.testing.expect(!globMatch("*.tmp", "sub/foo.tmp"));
+    try std.testing.expect(globMatch("**/foo.tmp", "sub/foo.tmp"));
+    try std.testing.expect(globMatch("a/**/b", "a/b"));
+    try std.testing.expect(globMatch("a/**/b", "a/x/y/b"));
+    try std.testing.expect(!globMatch("a/*/b", "a/x/y/b"));
 }
 
 test "Gitignore load and match tests" {
     const testing = std.testing;
     const allocator = testing.allocator;
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const temp_base = "test_gitignore_temp";
@@ -188,6 +228,7 @@ test "Gitignore load and match tests" {
             \\zig-cache/
             \\*.tmp
             \\*.log
+            \\!keep.tmp
             \\/anchored
             \\
     });
@@ -199,6 +240,7 @@ test "Gitignore load and match tests" {
     try testing.expect(try gitignore.isIgnored(allocator, temp_base, "", "zig-cache", true));
     try testing.expect(!try gitignore.isIgnored(allocator, temp_base, "", "zig-cache", false));
     try testing.expect(try gitignore.isIgnored(allocator, temp_base, "sub", "test.tmp", false));
+    try testing.expect(!try gitignore.isIgnored(allocator, temp_base, "", "keep.tmp", false));
     try testing.expect(try gitignore.isIgnored(allocator, temp_base, "", "tech.md.log", false));
     try testing.expect(try gitignore.isIgnored(allocator, temp_base, "sub", "tech.md.log", false));
     try testing.expect(try gitignore.isIgnored(allocator, temp_base, "", "anchored", false));

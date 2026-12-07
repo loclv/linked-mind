@@ -242,7 +242,7 @@ test "map-builder: scanning a custom target folder" {
     const testing = std.testing;
     const allocator = testing.allocator;
     
-    var test_threaded_io = std.Io.Threaded.global_single_threaded;
+    var test_threaded_io = std.Io.Threaded.init_single_threaded;
     const io = test_threaded_io.io();
 
     const temp_base = "test_map_builder_temp";

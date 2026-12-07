@@ -15,20 +15,38 @@ const graph = @import("graph.zig");
 const parser = @import("parser.zig");
 
 fn ensureNodeMtime(allocator: std.mem.Allocator, node: *parser.Node, mtime: i128) !void {
+    // Do not clobber a user-supplied `mtime:` frontmatter value.
+    if (node.metadata.contains("mtime")) return;
+
     const mtime_ms = @divTrunc(mtime, 1000000);
     const mtime_str = try std.fmt.allocPrint(allocator, "{d}", .{mtime_ms});
-    errdefer allocator.free(mtime_str);
 
     const key = try allocator.dupe(u8, "mtime");
     errdefer allocator.free(key);
 
-    if (node.metadata.getPtr("mtime")) |val_ptr| {
-        allocator.free(val_ptr.*);
-        val_ptr.* = mtime_str;
-        allocator.free(key);
-    } else {
-        try node.metadata.put(key, mtime_str);
+    try node.metadata.put(key, mtime_str);
+}
+
+/// True when any path segment is hidden (starts with '.').
+fn isHiddenPath(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len > 0 and seg[0] == '.') return true;
     }
+    return false;
+}
+
+/// Current UTC date as "YYYY-MM-DD" for export headers.
+fn currentDateStr(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const secs = std.Io.Timestamp.now(io, .real).toSeconds();
+    const epoch_day = (std.time.epoch.EpochSeconds{ .secs = @intCast(secs) }).getEpochDay();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}", .{
+        year_day.year,
+        @as(u64, @intFromEnum(month_day.month) + 1),
+        @as(u64, month_day.day_index + 1),
+    });
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -80,8 +98,10 @@ pub fn main(init: std.process.Init) !void {
 
     var kb_cache = cache.Cache.init(allocator);
     defer kb_cache.deinit();
-    kb_cache.load(init.io, "cache.json") catch |err| {
-        std.debug.print("Note: Could not load cache.json: {any}. Starting fresh.\n", .{err});
+    const cache_path = try std.fs.path.join(allocator, &[_][]const u8{ kb_dir_path, "cache.json" });
+    defer allocator.free(cache_path);
+    kb_cache.load(init.io, cache_path) catch |err| {
+        std.debug.print("Note: Could not load {s}: {any}. Starting fresh.\n", .{ cache_path, err });
     };
 
     var new_cache = cache.Cache.init(allocator);
@@ -91,6 +111,7 @@ pub fn main(init: std.process.Init) !void {
     defer walker.deinit();
 
     while (try walker.next(init.io)) |entry| {
+        if (isHiddenPath(entry.path)) continue;
         const is_supported = std.mem.endsWith(u8, entry.basename, ".md") or
             std.mem.endsWith(u8, entry.basename, ".org") or
             std.mem.endsWith(u8, entry.basename, ".txt") or
@@ -99,7 +120,10 @@ pub fn main(init: std.process.Init) !void {
             const absolute_path = try std.fs.path.join(allocator, &[_][]const u8{ kb_dir_path, entry.path });
             defer allocator.free(absolute_path);
 
-            const stat = try kb_dir.statFile(init.io, entry.path, .{});
+            const stat = kb_dir.statFile(init.io, entry.path, .{}) catch |err| {
+                std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                continue;
+            };
             const mtime = @as(i128, stat.mtime.toNanoseconds());
 
             var cached_entry: ?*cache.CacheEntry = null;
@@ -107,7 +131,10 @@ pub fn main(init: std.process.Init) !void {
                 if (cached.mtime == mtime) {
                     cached_entry = cached;
                 } else {
-                    const hash = try calculateHash(init.io, absolute_path);
+                    const hash = calculateHash(init.io, absolute_path) catch |err| {
+                        std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                        continue;
+                    };
                     if (std.mem.eql(u8, &hash, &cached.hash)) {
                         cached_entry = cached;
                         // Still update mtime so we skip hashing next time
@@ -127,8 +154,15 @@ pub fn main(init: std.process.Init) !void {
                     .node = new_node_copy,
                 });
             } else {
-                var node = try kb_parser.parseFile(absolute_path);
-                const hash = try calculateHash(init.io, absolute_path);
+                var node = kb_parser.parseFile(absolute_path) catch |err| {
+                    std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                    continue;
+                };
+                const hash = calculateHash(init.io, absolute_path) catch |err| {
+                    node.deinit(allocator);
+                    std.debug.print("Warning: skipping {s}: {any}\n", .{ entry.path, err });
+                    continue;
+                };
 
                 try ensureNodeMtime(allocator, &node, mtime);
                 // Add a clone to the graph because new_cache will own the 'node' struct
@@ -143,7 +177,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    try new_cache.save(init.io, "cache.json");
+    try new_cache.save(init.io, cache_path);
 
     try kb_graph.resolveBacklinks();
     var pr_scores = try kb_graph.computePageRank(10);
@@ -153,7 +187,9 @@ pub fn main(init: std.process.Init) !void {
         var bundle = std.Io.Writer.Allocating.init(allocator);
         defer bundle.deinit();
 
-        try bundle.writer.print("# LLM Knowledge Bundle\nGenerated on: {s}\n", .{"2026-04-07"});
+        const today = try currentDateStr(allocator, init.io);
+        defer allocator.free(today);
+        try bundle.writer.print("# LLM Knowledge Bundle\nGenerated on: {s}\n", .{today});
         if (filter_tag) |t| try bundle.writer.print("Filter Tag: {s}\n", .{t});
         if (filter_status) |s| try bundle.writer.print("Filter Status: {s}\n", .{s});
         try bundle.writer.print("\n", .{});
@@ -189,8 +225,10 @@ pub fn main(init: std.process.Init) !void {
 
         const bundle_data = try bundle.toOwnedSlice();
         defer allocator.free(bundle_data);
-        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "llm_knowledge.md", .data = bundle_data });
-        std.debug.print("Knowledge bundle written to llm_knowledge.md\n", .{});
+        const bundle_path = try std.fs.path.join(allocator, &[_][]const u8{ kb_dir_path, "llm_knowledge.md" });
+        defer allocator.free(bundle_path);
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = bundle_path, .data = bundle_data });
+        std.debug.print("Knowledge bundle written to {s}\n", .{bundle_path});
     } else if (std.mem.eql(u8, mode, "path")) {
         if (args.len < 5) {
             std.debug.print(
@@ -217,8 +255,10 @@ pub fn main(init: std.process.Init) !void {
         const csv = try kb_graph.generateMapCsv();
         defer allocator.free(csv);
 
-        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "map.csv", .data = csv });
-        std.debug.print("Knowledge graph map written to map.csv\n", .{});
+        const csv_path = try std.fs.path.join(allocator, &[_][]const u8{ kb_dir_path, "graph.csv" });
+        defer allocator.free(csv_path);
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = csv_path, .data = csv });
+        std.debug.print("Knowledge graph map written to {s}\n", .{csv_path});
     } else if (std.mem.eql(u8, mode, "gc")) {
         var threshold: usize = 3;
         var arg_j: usize = 3;
@@ -300,8 +340,10 @@ pub fn main(init: std.process.Init) !void {
         const json_data = try kb_graph.exportGraphJson(kb_dir_path);
         defer allocator.free(json_data);
 
-        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = "graph.json", .data = json_data });
-        std.debug.print("Graph data written to graph.json. Use a web server to view the dashboard.\n", .{});
+        const graph_path = try std.fs.path.join(allocator, &[_][]const u8{ kb_dir_path, "graph.json" });
+        defer allocator.free(graph_path);
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = graph_path, .data = json_data });
+        std.debug.print("Graph data written to {s}. Use a web server to view the dashboard.\n", .{graph_path});
     } else {
         var iter = kb_graph.nodes.iterator();
         while (iter.next()) |entry| {

@@ -158,11 +158,27 @@ pub const EmbeddingEngine = struct {
             }
         }.lessThan);
 
+        // Free the previous corpus state before rebuilding: vocabulary keys
+        // are heap-owned dupes and cached vectors own their entries. Clearing
+        // without freeing would leak both, and stale cache entries would keep
+        // vectors for docs that no longer exist.
+        {
+            var vocab_it = self.vocabulary.keyIterator();
+            while (vocab_it.next()) |key| self.allocator.free(key.*);
+        }
         self.vocabulary.clearRetainingCapacity();
         self.vocabulary.ensureTotalCapacity(@intCast(sorted_terms.items.len)) catch |err| {
             std.log.warn("vocabulary ensureCapacity failed: {}", .{err});
         };
         self.df.clearRetainingCapacity();
+        {
+            var cache_it = self.cache.iterator();
+            while (cache_it.next()) |entry| {
+                self.allocator.free(entry.key_ptr.*);
+                entry.value_ptr.deinit(self.allocator);
+            }
+        }
+        self.cache.clearRetainingCapacity();
 
         for (sorted_terms.items, 0..) |term, i| {
             const duped = try self.allocator.dupe(u8, term);

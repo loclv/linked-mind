@@ -204,15 +204,22 @@ pub fn build(b: *std.Build) void {
     });
     const run_mdlint_tests = b.addRunArtifact(mdlint_tests);
 
-    // A top level step for running all tests. dependOn can be called multiple
-    // times and since the two run steps do not depend on one another, this will
-    // make the two of them run in parallel.
+    // A top level step for running all tests.
+    //
+    // The run steps are chained rather than parallel: every test binary
+    // includes the tests of its transitive imports, so e.g. cache.zig tests
+    // execute inside both the exe and li binaries. Those tests write fixed
+    // filenames into the shared working directory, and parallel binaries
+    // race on them (intermittent crashes). Serializing the steps keeps the
+    // suite deterministic; it is fast enough that the lost parallelism is
+    // negligible.
+    run_exe_tests.step.dependOn(&run_mod_tests.step);
+    run_map_tests.step.dependOn(&run_exe_tests.step);
+    run_mindmap_tests.step.dependOn(&run_map_tests.step);
+    run_li_tests.step.dependOn(&run_mindmap_tests.step);
+    run_mdlint_tests.step.dependOn(&run_li_tests.step);
+
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&run_map_tests.step);
-    test_step.dependOn(&run_mindmap_tests.step);
-    test_step.dependOn(&run_li_tests.step);
     test_step.dependOn(&run_mdlint_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
