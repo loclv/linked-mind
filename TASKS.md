@@ -81,3 +81,10 @@ This checklist tracks the implementation of recommended features to enhance the 
 - [x] Support dynamic configuration loading from .li/config.json file in workspace root.
 - [x] Parse and propagate the actual finish_reason from LLM responses.
 - [x] Optimize allocating writer memory usage in request serialization.
+
+## Performance
+
+[ ] O(N²–N³) perf hotspots ( getContext ,  computePageRank ,  findShortestPath ,  detectClusters ,  suggestLinks ) — real issue on large KBs but a substantial refactor, not a bug fix:
+
+- Recursive graph traversals (Tarjan,  traverseDfs ) — stack depth risk on very deep graphs.
+- `li` path  multi-word titles — takes two separate args; joining isn't applicable without a syntax change (e.g.  `--` ).
